@@ -1,0 +1,960 @@
+//! Scoped Vulkan conversion of linear NV15 pictures into scanout-ready HDR10.
+//!
+//! Native objects never escape this module. GPU operations and destruction are
+//! serialized, imported descriptors are borrowed only while their owners live,
+//! and output leases prevent reuse while an external display owns a picture.
+
+use anyhow::{Context, Result, bail, ensure};
+use libplacebo_sys as ffi;
+use std::{
+    ffi::CString,
+    fmt,
+    fs::File,
+    os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
+    path::Path,
+    ptr,
+    sync::{Arc, Mutex, MutexGuard},
+};
+
+/// Byte layout of one explicitly linear NV15 allocation.
+#[derive(Clone, Copy, Debug)]
+pub struct Nv15Layout {
+    pub width: u32,
+    pub height: u32,
+    pub offsets: [u32; 2],
+    pub pitches: [u32; 2],
+}
+
+impl Nv15Layout {
+    fn validate(self, allocation: usize) -> Result<()> {
+        ensure!(
+            self.width > 0
+                && self.width <= 4096
+                && self.width.is_multiple_of(4)
+                && self.height > 0
+                && self.height <= 2304
+                && self.height.is_multiple_of(2),
+            "NV15 dimensions must be 4x2 aligned and at most 4096x2304"
+        );
+        ensure!(
+            allocation > 0 && allocation <= u32::MAX as usize && allocation.is_multiple_of(4),
+            "NV15 allocation does not fit the shader address space"
+        );
+        let row = u64::from(self.width) * 5 / 4;
+        let mut ends = [0; 2];
+        for (plane, end) in ends.iter_mut().enumerate() {
+            ensure!(
+                u64::from(self.pitches[plane]) >= row,
+                "NV15 pitch is too short"
+            );
+            let rows = self.height >> plane;
+            *end = u64::from(self.offsets[plane])
+                + u64::from(rows - 1) * u64::from(self.pitches[plane])
+                + row;
+            ensure!(*end <= allocation as u64, "NV15 plane exceeds allocation");
+        }
+        ensure!(
+            ends[0] <= u64::from(self.offsets[1]) || ends[1] <= u64::from(self.offsets[0]),
+            "NV15 planes overlap"
+        );
+        Ok(())
+    }
+}
+
+/// One Dolby Vision reshaping segment.
+#[derive(Clone, Debug)]
+pub enum Segment {
+    Polynomial([f32; 3]),
+    Mmr {
+        order: u8,
+        constant: f32,
+        coefficients: [[f32; 7]; 3],
+    },
+}
+
+/// One component's normalized pivots and reshaping segments.
+#[derive(Clone, Debug)]
+pub struct Curve {
+    pub pivots: Vec<f32>,
+    pub segments: Vec<Segment>,
+}
+
+/// Resolved, per-picture Profile 5 metadata. References must be resolved in
+/// decode order by the caller before pictures are reordered for presentation.
+#[derive(Clone, Debug)]
+pub struct DolbyVisionMetadata {
+    pub nonlinear_offset: [f32; 3],
+    pub nonlinear: [[f32; 3]; 3],
+    pub linear: [[f32; 3]; 3],
+    pub curves: [Curve; 3],
+    pub source_min_pq: u16,
+    pub source_max_pq: u16,
+    pub scene_max_pq: Option<u16>,
+    pub scene_avg_pq: Option<u16>,
+}
+
+impl DolbyVisionMetadata {
+    fn native(&self) -> Result<Box<ffi::pl_dovi_metadata>> {
+        ensure!(
+            self.source_min_pq < self.source_max_pq && self.source_max_pq <= 4095,
+            "invalid Dolby Vision source PQ range"
+        );
+        ensure!(
+            self.scene_max_pq
+                .into_iter()
+                .chain(self.scene_avg_pq)
+                .all(|v| v <= 4095),
+            "invalid Dolby Vision scene PQ values"
+        );
+        ensure!(
+            self.nonlinear_offset
+                .iter()
+                .chain(self.nonlinear.iter().flatten())
+                .chain(self.linear.iter().flatten())
+                .all(|v| v.is_finite()),
+            "non-finite Dolby Vision matrix"
+        );
+        let mut out = Box::<ffi::pl_dovi_metadata>::default();
+        out.nonlinear_offset = self.nonlinear_offset;
+        out.nonlinear.m = self.nonlinear;
+        out.linear.m = self.linear;
+        for (dst, curve) in out.comp.iter_mut().zip(&self.curves) {
+            ensure!(
+                (2..=9).contains(&curve.pivots.len())
+                    && curve.segments.len() + 1 == curve.pivots.len(),
+                "invalid RPU pivot count"
+            );
+            ensure!(
+                curve
+                    .pivots
+                    .iter()
+                    .all(|p| p.is_finite() && (0.0..=1.0).contains(p))
+                    && curve.pivots.windows(2).all(|p| p[0] < p[1]),
+                "invalid RPU pivots"
+            );
+            dst.num_pivots = curve.pivots.len() as u8;
+            dst.pivots[..curve.pivots.len()].copy_from_slice(&curve.pivots);
+            for (i, segment) in curve.segments.iter().enumerate() {
+                match segment {
+                    Segment::Polynomial(coeffs) => {
+                        ensure!(coeffs.iter().all(|v| v.is_finite()), "invalid polynomial");
+                        dst.poly_coeffs[i] = *coeffs;
+                    }
+                    Segment::Mmr {
+                        order,
+                        constant,
+                        coefficients,
+                    } => {
+                        ensure!(
+                            (1..=3).contains(order)
+                                && constant.is_finite()
+                                && coefficients.iter().flatten().all(|v| v.is_finite()),
+                            "invalid MMR"
+                        );
+                        dst.method[i] = 1;
+                        dst.mmr_order[i] = *order;
+                        dst.mmr_constant[i] = *constant;
+                        dst.mmr_coeffs[i] = *coefficients;
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Exact output layout for explicit-linear ABGR2101010 KMS import.
+#[derive(Clone, Copy, Debug)]
+pub struct OutputLayout {
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub fourcc: u32,
+    pub modifier: u64,
+    pub allocation_bytes: u64,
+}
+
+struct Device {
+    log: ffi::pl_log,
+    vulkan: ffi::pl_vulkan,
+    gpu: ffi::pl_gpu,
+    renderer: ffi::pl_renderer,
+    dispatch: ffi::pl_dispatch,
+    planes: [ffi::pl_tex; 3],
+    gbm: Option<gbm::Device<File>>,
+    // libplacebo compares this pointer when deciding whether metadata changed.
+    // Allocate its replacement before dropping this box, never mutate in place.
+    metadata: Option<Box<ffi::pl_dovi_metadata>>,
+}
+
+// SAFETY: all access, including destruction, is serialized by the shared mutex.
+// The Vulkan GPU is checked for thread-safe operation before publication.
+// No native pointer is exposed to clients.
+unsafe impl Send for Device {}
+
+impl Device {
+    fn lock(core: &Mutex<Self>) -> MutexGuard<'_, Self> {
+        // Retaining native resources after a Rust panic is preferable to leaking
+        // them; no native callback enters Rust, and no partial public mutation
+        // can run concurrently with this lock.
+        core.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        // SAFETY: this is the final core owner, after all output targets died.
+        unsafe {
+            if !self.gpu.is_null() {
+                ffi::pl_gpu_finish(self.gpu);
+            }
+            if !self.gpu.is_null() {
+                for plane in &mut self.planes {
+                    ffi::pl_tex_destroy(self.gpu, plane);
+                }
+            }
+            ffi::pl_dispatch_destroy(&mut self.dispatch);
+            ffi::pl_renderer_destroy(&mut self.renderer);
+            ffi::pl_vulkan_destroy(&mut self.vulkan);
+            ffi::pl_log_destroy(&mut self.log);
+        }
+    }
+}
+
+struct TargetState {
+    texture: ffi::pl_tex,
+    semaphore: ffi::VkSemaphore,
+    value: u64,
+    held: bool,
+    bo: Option<gbm::BufferObject<()>>,
+}
+// SAFETY: target state is accessed with the core lock held, then its own lock.
+unsafe impl Send for TargetState {}
+
+struct Target {
+    core: Arc<Mutex<Device>>,
+    state: Mutex<TargetState>,
+    fd: OwnedFd,
+    layout: OutputLayout,
+}
+
+impl Drop for Target {
+    fn drop(&mut self) {
+        let device = Device::lock(&self.core);
+        let state = self.state.get_mut().unwrap_or_else(|p| p.into_inner());
+        // SAFETY: final target lease means no KMS consumer still owns it. The
+        // context is retained and locked until all native resources are freed.
+        unsafe {
+            if state.held {
+                ffi::pl_vulkan_release_ex(
+                    device.gpu,
+                    &ffi::pl_vulkan_release_params {
+                        tex: state.texture,
+                        layout: ffi::VK_IMAGE_LAYOUT_GENERAL,
+                        qf: ffi::VK_QUEUE_FAMILY_EXTERNAL as u32,
+                        ..Default::default()
+                    },
+                );
+            }
+            ffi::pl_gpu_finish(device.gpu);
+            ffi::pl_tex_destroy(device.gpu, &mut state.texture);
+            ffi::pl_vulkan_sem_destroy(device.gpu, &mut state.semaphore);
+        }
+        // GBM's safe wrapper is not Send. Its destruction, just like allocation,
+        // must finish before releasing the core lock used by this boundary.
+        drop(state.bo.take());
+    }
+}
+
+/// Lease on a finished RGB10 frame. Keep this alive through its replacing page
+/// flip; dropping the lease makes its allocation eligible for the next render.
+#[derive(Clone)]
+pub struct RenderedFrame(Arc<Target>);
+
+impl fmt::Debug for RenderedFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RenderedFrame")
+            .field("layout", &self.0.layout)
+            .finish()
+    }
+}
+impl AsFd for RenderedFrame {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.fd.as_fd()
+    }
+}
+impl RenderedFrame {
+    pub fn layout(&self) -> OutputLayout {
+        self.0.layout
+    }
+}
+
+/// GPU converter with a fixed number of leased output allocations.
+///
+/// Conversion completes GPU work and transfers external queue ownership before
+/// returning. The caller must keep the decoder allocation alive during render.
+pub struct Converter {
+    core: Arc<Mutex<Device>>,
+    targets: Vec<Arc<Target>>,
+    width: u32,
+    height: u32,
+}
+
+impl Converter {
+    /// Opens a hardware Vulkan device matching the GBM render node and creates
+    /// the output pool. Failure leaves the caller's display untouched.
+    pub fn new(render_node: &Path, width: u32, height: u32, pool_size: usize) -> Result<Self> {
+        ensure!(
+            (2..=16).contains(&pool_size),
+            "output pool must contain 2..16 buffers"
+        );
+        ensure!(
+            width > 0
+                && width <= 4096
+                && width.is_multiple_of(4)
+                && height > 0
+                && height <= 2304
+                && height.is_multiple_of(2),
+            "invalid converter dimensions"
+        );
+        Nv15Layout {
+            width,
+            height,
+            offsets: [0, width * 5 / 4 * height],
+            pitches: [width * 5 / 4; 2],
+        }
+        .validate((width as usize * height as usize * 15 / 8).next_multiple_of(4))?;
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .open(render_node)
+            .context("open Vulkan render node")?;
+        let node = nix::sys::stat::fstat(&file).context("identify Vulkan render node")?;
+        let mut device = Device {
+            log: ptr::null(),
+            vulkan: ptr::null(),
+            gpu: ptr::null(),
+            renderer: ptr::null_mut(),
+            dispatch: ptr::null_mut(),
+            planes: [ptr::null(); 3],
+            gbm: None,
+            metadata: None,
+        };
+        // SAFETY: pointers reference local parameter values for synchronous
+        // creation. The owned Device cleans up partial initialization on error.
+        unsafe {
+            device.log = ffi::pl_log_create(
+                ffi::PL_API_VER as i32,
+                &ffi::pl_log_params {
+                    log_level: ffi::PL_LOG_WARN,
+                    ..Default::default()
+                },
+            );
+            ensure!(!device.log.is_null(), "create libplacebo log");
+            device.vulkan = ffi::pl_vulkan_create(
+                device.log,
+                &ffi::pl_vulkan_params {
+                    device_uuid: [0; 16],
+                    ..ffi::pl_vulkan_default_params
+                },
+            );
+            ensure!(!device.vulkan.is_null(), "create hardware Vulkan device");
+            device.gpu = (*device.vulkan).gpu;
+            ensure!(
+                (*device.gpu).limits.thread_safe,
+                "Vulkan GPU is not thread safe"
+            );
+            ensure!(
+                (*device.gpu).import_caps.buf & u64::from(ffi::PL_HANDLE_DMA_BUF) != 0
+                    && (*device.gpu).import_caps.tex & u64::from(ffi::PL_HANDLE_DMA_BUF) != 0,
+                "Vulkan GPU cannot import DMA-BUF buffers and textures"
+            );
+            let mut drm = ffi::VkPhysicalDeviceDrmPropertiesEXT {
+                sType: ffi::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT,
+                ..Default::default()
+            };
+            let mut properties = ffi::VkPhysicalDeviceProperties2 {
+                sType: ffi::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                pNext: ptr::from_mut(&mut drm).cast(),
+                ..Default::default()
+            };
+            ffi::vkGetPhysicalDeviceProperties2((*device.vulkan).phys_device, &mut properties);
+            ensure!(
+                drm.hasRender != 0
+                    && drm.renderMajor == nix::sys::stat::major(node.st_rdev) as i64
+                    && drm.renderMinor == nix::sys::stat::minor(node.st_rdev) as i64,
+                "selected Vulkan GPU does not match the GBM render node"
+            );
+            device.renderer = ffi::pl_renderer_create(device.log, device.gpu);
+            device.dispatch = ffi::pl_dispatch_create(device.log, device.gpu);
+            ensure!(
+                !device.renderer.is_null() && !device.dispatch.is_null(),
+                "create renderer"
+            );
+            let format = ffi::pl_find_fmt(
+                device.gpu,
+                ffi::PL_FMT_UNORM,
+                1,
+                16,
+                16,
+                ffi::PL_FMT_CAP_SAMPLEABLE | ffi::PL_FMT_CAP_STORABLE | ffi::PL_FMT_CAP_RENDERABLE,
+            );
+            ensure!(!format.is_null(), "Vulkan GPU lacks R16 storage textures");
+            for (i, plane) in device.planes.iter_mut().enumerate() {
+                let shift = u32::from(i != 0);
+                *plane = ffi::pl_tex_create(
+                    device.gpu,
+                    &ffi::pl_tex_params {
+                        w: (width >> shift) as i32,
+                        h: (height >> shift) as i32,
+                        format,
+                        sampleable: true,
+                        storable: true,
+                        renderable: true,
+                        ..Default::default()
+                    },
+                );
+                ensure!(!plane.is_null(), "allocate R16 plane");
+            }
+        }
+        device.gbm = Some(gbm::Device::new(file).context("create GBM output allocator")?);
+        let core = Arc::new(Mutex::new(device));
+        let mut converter = Self {
+            core,
+            targets: Vec::new(),
+            width,
+            height,
+        };
+        for _ in 0..pool_size {
+            converter.targets.push(converter.allocate_target()?);
+        }
+        Ok(converter)
+    }
+
+    fn allocate_target(&self) -> Result<Arc<Target>> {
+        let device = Device::lock(&self.core);
+        let bo = device
+            .gbm
+            .as_ref()
+            .unwrap()
+            .create_buffer_object::<()>(
+                self.width,
+                self.height,
+                gbm::Format::Abgr2101010,
+                gbm::BufferObjectFlags::LINEAR | gbm::BufferObjectFlags::RENDERING,
+            )
+            .context("allocate linear RGB10 output")?;
+        ensure!(
+            bo.modifier() == gbm::Modifier::Linear,
+            "GBM output is not explicit linear"
+        );
+        let fd = bo.fd().context("export RGB10 output")?;
+        let allocation = nix::unistd::lseek(&fd, 0, nix::unistd::Whence::SeekEnd)
+            .context("query RGB10 allocation length")?;
+        ensure!(
+            allocation >= i64::from(bo.stride()) * i64::from(self.height),
+            "short RGB10 allocation"
+        );
+        let layout = OutputLayout {
+            width: self.width,
+            height: self.height,
+            pitch: bo.stride(),
+            fourcc: gbm::Format::Abgr2101010 as u32,
+            modifier: 0,
+            allocation_bytes: allocation as u64,
+        };
+        let mut state = TargetState {
+            texture: ptr::null(),
+            semaphore: ptr::null_mut(),
+            value: 0,
+            held: false,
+            bo: Some(bo),
+        };
+        // SAFETY: the GBM object and its exported fd are retained in Target.
+        // Vulkan imports its own reference; all calls are serialized by core.
+        unsafe {
+            let format = ffi::pl_find_fourcc(device.gpu, layout.fourcc);
+            ensure!(
+                !format.is_null()
+                    && !(*format).opaque
+                    && (*format).texel_size == 4
+                    && (*format).caps & ffi::PL_FMT_CAP_RENDERABLE != 0,
+                "RGB10 output format unavailable"
+            );
+            state.texture = ffi::pl_tex_create(
+                device.gpu,
+                &ffi::pl_tex_params {
+                    w: self.width as i32,
+                    h: self.height as i32,
+                    format,
+                    renderable: true,
+                    import_handle: ffi::PL_HANDLE_DMA_BUF,
+                    shared_mem: ffi::pl_shared_mem {
+                        handle: ffi::pl_handle { fd: fd.as_raw_fd() },
+                        size: allocation as usize,
+                        stride_w: layout.pitch as usize,
+                        drm_format_mod: 0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            ensure!(!state.texture.is_null(), "import RGB10 GBM texture");
+            state.semaphore = ffi::pl_vulkan_sem_create(
+                device.gpu,
+                &ffi::pl_vulkan_sem_params {
+                    type_: ffi::VK_SEMAPHORE_TYPE_TIMELINE,
+                    ..Default::default()
+                },
+            );
+            if state.semaphore.is_null() {
+                ffi::pl_tex_destroy(device.gpu, &mut state.texture);
+                bail!("create output timeline semaphore");
+            }
+        }
+        Ok(Arc::new(Target {
+            core: Arc::clone(&self.core),
+            state: Mutex::new(state),
+            fd,
+            layout,
+        }))
+    }
+
+    /// Converts one full-size picture. No output buffer is overwritten while
+    /// any caller still retains a lease. GPU and KMS synchronization are separate:
+    /// this waits for GPU completion, the caller must retire KMS leases on flips.
+    pub fn render(
+        &mut self,
+        input: BorrowedFd<'_>,
+        layout: Nv15Layout,
+        metadata: &DolbyVisionMetadata,
+    ) -> Result<RenderedFrame> {
+        ensure!(
+            layout.width == self.width && layout.height == self.height,
+            "NV15 extent changed"
+        );
+        let allocation = usize::try_from(
+            nix::unistd::lseek(input, 0, nix::unistd::Whence::SeekEnd)
+                .context("query NV15 allocation length")?,
+        )
+        .context("invalid NV15 allocation length")?;
+        layout.validate(allocation)?;
+        let native = metadata.native()?;
+        let target = self
+            .targets
+            .iter()
+            .find(|slot| Arc::strong_count(slot) == 1)
+            .context("all converted output buffers are still leased")?;
+        let mut device = Device::lock(&self.core);
+        let mut state = target.state.lock().unwrap_or_else(|p| p.into_inner());
+        // SAFETY: the caller's borrowed fd lives through GPU completion, all
+        // native pointers are retained and locked, and validated layouts bound
+        // every shader load. Target uniqueness prevents external scanout races.
+        unsafe {
+            ensure!(
+                allocation <= (*device.gpu).limits.max_ssbo_size,
+                "NV15 exceeds GPU storage limit"
+            );
+            if state.held {
+                ffi::pl_vulkan_release_ex(
+                    device.gpu,
+                    &ffi::pl_vulkan_release_params {
+                        tex: state.texture,
+                        layout: ffi::VK_IMAGE_LAYOUT_GENERAL,
+                        qf: ffi::VK_QUEUE_FAMILY_EXTERNAL as u32,
+                        ..Default::default()
+                    },
+                );
+                state.held = false;
+            }
+            let mut buffer = ffi::pl_buf_create(
+                device.gpu,
+                &ffi::pl_buf_params {
+                    size: allocation,
+                    storable: true,
+                    import_handle: ffi::PL_HANDLE_DMA_BUF,
+                    shared_mem: ffi::pl_shared_mem {
+                        handle: ffi::pl_handle {
+                            fd: input.as_raw_fd(),
+                        },
+                        size: allocation,
+                        drm_format_mod: 0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            ensure!(!buffer.is_null(), "import decoder NV15 storage buffer");
+            // Even an error after dispatch must complete reads before returning
+            // the borrowed decoder buffer to its pool.
+            let result = (|| -> Result<()> {
+                for plane in 0..3 {
+                    unpack(&device, buffer, allocation, layout, plane)?;
+                }
+                device.metadata = Some(native);
+                let mut source = ffi::pl_frame {
+                    num_planes: 3,
+                    repr: ffi::pl_color_repr {
+                        sys: ffi::PL_COLOR_SYSTEM_DOLBYVISION,
+                        levels: ffi::PL_COLOR_LEVELS_FULL,
+                        bits: ffi::pl_bit_encoding {
+                            sample_depth: 16,
+                            color_depth: 10,
+                            bit_shift: 0,
+                        },
+                        dovi: &**device.metadata.as_ref().unwrap(),
+                        ..Default::default()
+                    },
+                    color: ffi::pl_color_space_hdr10,
+                    ..Default::default()
+                };
+                source.color.hdr.min_luma = ffi::pl_hdr_rescale(
+                    ffi::PL_HDR_PQ,
+                    ffi::PL_HDR_NITS,
+                    metadata.source_min_pq as f32 / 4095.0,
+                );
+                source.color.hdr.max_luma = ffi::pl_hdr_rescale(
+                    ffi::PL_HDR_PQ,
+                    ffi::PL_HDR_NITS,
+                    metadata.source_max_pq as f32 / 4095.0,
+                );
+                source.color.hdr.max_pq_y =
+                    metadata.scene_max_pq.map_or(0.0, |v| f32::from(v) / 4095.0);
+                source.color.hdr.avg_pq_y =
+                    metadata.scene_avg_pq.map_or(0.0, |v| f32::from(v) / 4095.0);
+                for (i, plane) in source.planes[..3].iter_mut().enumerate() {
+                    plane.texture = device.planes[i];
+                    plane.components = 1;
+                    plane.component_mapping = [i as i32, -1, -1, -1];
+                    if i != 0 {
+                        plane.shift_x = -0.5;
+                    }
+                }
+                let mut output = ffi::pl_frame {
+                    num_planes: 1,
+                    repr: ffi::pl_color_repr {
+                        sys: ffi::PL_COLOR_SYSTEM_RGB,
+                        levels: ffi::PL_COLOR_LEVELS_FULL,
+                        alpha: ffi::PL_ALPHA_INDEPENDENT,
+                        bits: ffi::pl_bit_encoding {
+                            sample_depth: 10,
+                            color_depth: 10,
+                            bit_shift: 0,
+                        },
+                        ..Default::default()
+                    },
+                    color: ffi::pl_color_space_hdr10,
+                    ..Default::default()
+                };
+                output.color.hdr.max_luma = 1000.0;
+                output.planes[0] = ffi::pl_plane {
+                    texture: state.texture,
+                    components: 4,
+                    component_mapping: [0, 1, 2, 3],
+                    ..Default::default()
+                };
+                let params = ffi::pl_render_params {
+                    dither_params: ptr::null(),
+                    peak_detect_params: ptr::null(),
+                    ..ffi::pl_render_default_params
+                };
+                ensure!(
+                    ffi::pl_render_image(device.renderer, &source, &output, &params),
+                    "render Profile 5 HDR10 picture"
+                );
+                state.value = state
+                    .value
+                    .checked_add(1)
+                    .context("output timeline exhausted")?;
+                ensure!(
+                    ffi::pl_vulkan_hold_ex(
+                        device.gpu,
+                        &ffi::pl_vulkan_hold_params {
+                            tex: state.texture,
+                            layout: ffi::VK_IMAGE_LAYOUT_GENERAL,
+                            qf: ffi::VK_QUEUE_FAMILY_EXTERNAL as u32,
+                            semaphore: ffi::pl_vulkan_sem {
+                                sem: state.semaphore,
+                                value: state.value
+                            },
+                            ..Default::default()
+                        }
+                    ),
+                    "transfer converted image to external display ownership"
+                );
+                state.held = true;
+                Ok(())
+            })();
+            ffi::pl_gpu_finish(device.gpu);
+            ffi::pl_buf_destroy(device.gpu, &mut buffer);
+            result?;
+            let wait = ffi::VkSemaphoreWaitInfo {
+                sType: ffi::VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+                semaphoreCount: 1,
+                pSemaphores: &state.semaphore,
+                pValues: &state.value,
+                ..Default::default()
+            };
+            ensure!(
+                ffi::vkWaitSemaphores((*device.vulkan).device, &wait, 0) == ffi::VK_SUCCESS,
+                "converted image ownership semaphore did not complete"
+            );
+        }
+        Ok(RenderedFrame(Arc::clone(target)))
+    }
+}
+
+unsafe fn unpack(
+    device: &Device,
+    buffer: ffi::pl_buf,
+    allocation: usize,
+    layout: Nv15Layout,
+    plane: usize,
+) -> Result<()> {
+    // SAFETY: only called with the device lock and live buffer, after checked
+    // layout validation. Shader generation copies every temporary description.
+    unsafe {
+        let target = device.planes[plane];
+        let p = usize::from(plane != 0);
+        let mut words = ffi::pl_buffer_var {
+            var: ffi::pl_var_uint(c"words".as_ptr()),
+            ..Default::default()
+        };
+        words.var.dim_a = (allocation / 4) as i32;
+        words.layout = ffi::pl_std430_layout(0, &words.var);
+        let descriptor = ffi::pl_shader_desc {
+            desc: ffi::pl_desc {
+                name: c"packed_data".as_ptr(),
+                type_: ffi::PL_DESC_BUF_STORAGE,
+                access: ffi::PL_DESC_ACCESS_READONLY,
+                ..Default::default()
+            },
+            binding: ffi::pl_desc_binding {
+                object: buffer.cast(),
+                ..Default::default()
+            },
+            buffer_vars: &mut words,
+            num_buffer_vars: 1,
+            ..Default::default()
+        };
+        let body = CString::new(format!(
+            "uvec2 pos = gl_GlobalInvocationID.xy;\n            if (pos.x >= {w}u || pos.y >= {h}u) return;\n            uint bit_idx = (pos.x * {step}u + {component}u) * 10u;\n            uint byte_idx = {offset}u + pos.y * {pitch}u + bit_idx / 8u;\n            uint a = (words[byte_idx / 4u] >> ((byte_idx % 4u) * 8u)) & 255u;\n            uint b = (words[(byte_idx + 1u) / 4u] >> (((byte_idx + 1u) % 4u) * 8u)) & 255u;\n            uint value = ((a | (b << 8u)) >> (bit_idx % 8u)) & 1023u;\n            color = vec4(float(value) / 65535.0, 0.0, 0.0, 1.0);",
+            w = layout.width >> p,
+            h = layout.height >> p,
+            step = if p == 0 { 1 } else { 2 },
+            component = plane.saturating_sub(1),
+            offset = layout.offsets[p],
+            pitch = layout.pitches[p]
+        ))?;
+        let mut shader = ffi::pl_dispatch_begin(device.dispatch);
+        ensure!(!shader.is_null(), "begin NV15 unpack shader");
+        if !ffi::pl_shader_custom(
+            shader,
+            &ffi::pl_custom_shader {
+                body: body.as_ptr(),
+                description: c"NV15 10-bit unpack".as_ptr(),
+                output: ffi::PL_SHADER_SIG_COLOR,
+                compute: true,
+                compute_group_size: [16, 16],
+                output_w: (*target).params.w,
+                output_h: (*target).params.h,
+                descriptors: &descriptor,
+                num_descriptors: 1,
+                ..Default::default()
+            },
+        ) {
+            ffi::pl_dispatch_abort(device.dispatch, &mut shader);
+            bail!("generate NV15 unpack shader");
+        }
+        ensure!(
+            ffi::pl_dispatch_finish(
+                device.dispatch,
+                &ffi::pl_dispatch_params {
+                    shader: &mut shader,
+                    target,
+                    ..Default::default()
+                }
+            ),
+            "dispatch NV15 unpack shader"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_nv15_overlaps_short_buffers_and_bad_rows() {
+        let valid = Nv15Layout {
+            width: 64,
+            height: 32,
+            offsets: [0, 4096],
+            pitches: [128, 128],
+        };
+        assert!(valid.validate(6144).is_ok());
+        assert!(valid.validate(6000).is_err());
+        assert!(
+            Nv15Layout {
+                offsets: [0, 0],
+                ..valid
+            }
+            .validate(6144)
+            .is_err()
+        );
+        assert!(
+            Nv15Layout {
+                pitches: [64, 128],
+                ..valid
+            }
+            .validate(6144)
+            .is_err()
+        );
+        assert!(
+            Nv15Layout {
+                width: u32::MAX,
+                ..valid
+            }
+            .validate(6144)
+            .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod gpu_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a Vulkan implementation; explicitly runnable on llvmpipe"]
+    fn gpu_unpack_matches_padded_nv15() -> Result<()> {
+        let width = 68u32;
+        let height = 34u32;
+        let pitch = 96u32;
+        let layout = Nv15Layout {
+            width,
+            height,
+            pitches: [pitch; 2],
+            offsets: [0, pitch * height],
+        };
+        let mut packed = vec![0u8; (pitch * height * 3 / 2) as usize];
+        layout.validate(packed.len())?;
+        for plane in 0..2 {
+            for y in 0..(height >> plane) {
+                for x in 0..width {
+                    let value = ((x * 53 + y * 97 + plane as u32 * 311) & 1023) as u16;
+                    let bit = x * 10;
+                    let index = (layout.offsets[plane] + y * pitch + bit / 8) as usize;
+                    let shifted = value << (bit % 8);
+                    packed[index] |= shifted as u8;
+                    packed[index + 1] |= (shifted >> 8) as u8;
+                }
+            }
+        }
+        let mut device = Device {
+            log: ptr::null(),
+            vulkan: ptr::null(),
+            gpu: ptr::null(),
+            renderer: ptr::null_mut(),
+            dispatch: ptr::null_mut(),
+            planes: [ptr::null(); 3],
+            gbm: None,
+            metadata: None,
+        };
+        // SAFETY: test owns the core and all host allocations through finish.
+        unsafe {
+            device.log = ffi::pl_log_create(ffi::PL_API_VER as i32, ptr::null());
+            device.vulkan = ffi::pl_vulkan_create(
+                device.log,
+                &ffi::pl_vulkan_params {
+                    allow_software: true,
+                    ..ffi::pl_vulkan_default_params
+                },
+            );
+            ensure!(
+                !device.vulkan.is_null(),
+                "create software Vulkan test device"
+            );
+            device.gpu = (*device.vulkan).gpu;
+            device.dispatch = ffi::pl_dispatch_create(device.log, device.gpu);
+            ensure!(!device.dispatch.is_null(), "create test dispatch");
+            let format = ffi::pl_find_fmt(
+                device.gpu,
+                ffi::PL_FMT_UNORM,
+                1,
+                16,
+                16,
+                ffi::PL_FMT_CAP_SAMPLEABLE
+                    | ffi::PL_FMT_CAP_STORABLE
+                    | ffi::PL_FMT_CAP_RENDERABLE
+                    | ffi::PL_FMT_CAP_HOST_READABLE,
+            );
+            ensure!(!format.is_null(), "find test R16 format");
+            for (i, plane) in device.planes.iter_mut().enumerate() {
+                let shift = u32::from(i != 0);
+                *plane = ffi::pl_tex_create(
+                    device.gpu,
+                    &ffi::pl_tex_params {
+                        w: (width >> shift) as i32,
+                        h: (height >> shift) as i32,
+                        format,
+                        sampleable: true,
+                        storable: true,
+                        renderable: true,
+                        host_readable: true,
+                        ..Default::default()
+                    },
+                );
+                ensure!(!plane.is_null(), "allocate test plane");
+            }
+            let mut buffer = ffi::pl_buf_create(
+                device.gpu,
+                &ffi::pl_buf_params {
+                    size: packed.len(),
+                    storable: true,
+                    initial_data: packed.as_ptr().cast(),
+                    ..Default::default()
+                },
+            );
+            ensure!(!buffer.is_null(), "create test NV15 buffer");
+            let result = (|| -> Result<()> {
+                for plane in 0..3 {
+                    unpack(&device, buffer, packed.len(), layout, plane)?;
+                    let shift = u32::from(plane != 0);
+                    let w = width >> shift;
+                    let h = height >> shift;
+                    let mut values = vec![0u16; (w * h) as usize];
+                    ensure!(
+                        ffi::pl_tex_download(
+                            device.gpu,
+                            &ffi::pl_tex_transfer_params {
+                                tex: device.planes[plane],
+                                ptr: values.as_mut_ptr().cast(),
+                                ..Default::default()
+                            }
+                        ),
+                        "download unpacked samples"
+                    );
+                    for y in 0..h {
+                        for x in 0..w {
+                            let sample = if plane == 0 {
+                                x
+                            } else {
+                                x * 2 + plane as u32 - 1
+                            };
+                            let expected = ((sample * 53 + y * 97 + shift * 311) & 1023) as u16;
+                            ensure!(
+                                values[(y * w + x) as usize] == expected,
+                                "unpack mismatch at plane {plane}, {x},{y}"
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            ffi::pl_gpu_finish(device.gpu);
+            ffi::pl_buf_destroy(device.gpu, &mut buffer);
+            result
+        }
+    }
+}

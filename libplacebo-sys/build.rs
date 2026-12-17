@@ -1,40 +1,44 @@
-extern crate bindgen;
-extern crate system_deps;
-
-use std::env;
-use std::fs::File;
-use std::io::Write;
-use std::path::PathBuf;
-
-fn format_write(builder: bindgen::Builder) -> String {
-    builder
-        .generate()
-        .unwrap()
-        .to_string()
-        .replace("/**", "/*")
-        .replace("/*!", "/*")
-}
+use std::{env, fs, path::PathBuf};
 
 fn main() {
-    let libs = system_deps::Config::new().probe().unwrap();
-    let headers = libs.get("libplacebo").unwrap().include_paths.clone();
-
-    let mut builder = bindgen::builder().header("data/placebo.h");
-
-    for header in headers {
-        builder = builder.clang_arg("-I").clang_arg(header.to_str().unwrap());
+    let library = pkg_config::Config::new()
+        .atleast_version("7.351")
+        .probe("libplacebo")
+        .expect("libplacebo >= 7.351 development files required");
+    let vulkan = pkg_config::Config::new()
+        .probe("vulkan")
+        .expect("Vulkan development files required");
+    let mut builder = bindgen::Builder::default()
+        .header("data/placebo.h")
+        .allowlist_function("pl_.*")
+        .allowlist_function("vkWaitSemaphores|vkGetPhysicalDeviceProperties2")
+        .allowlist_type("VkPhysicalDeviceDrmPropertiesEXT")
+        .allowlist_type("pl_.*")
+        .allowlist_var("PL_.*|VK_.*|pl_.*")
+        .prepend_enum_name(false)
+        .derive_default(true)
+        .generate_comments(false)
+        .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()));
+    for path in library
+        .include_paths
+        .iter()
+        .chain(vulkan.include_paths.iter())
+    {
+        builder = builder.clang_arg(format!("-I{}", path.display()));
     }
-
-    builder = builder.default_enum_style(bindgen::EnumVariation::Rust {
-        non_exhaustive: false,
-    });
-
-    // Manually fix the comment so rustdoc won't try to pick them
-    let s = format_write(builder);
-
-    let out_path = PathBuf::from(env::var("OUT_DIR").unwrap());
-
-    let mut file = File::create(out_path.join("placebo.rs")).unwrap();
-
-    let _ = file.write(s.as_bytes());
+    let bindings = builder.generate().expect("generate libplacebo bindings");
+    let output = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    bindings
+        .write_to_file(output.join("placebo.rs"))
+        .expect("write bindings");
+    let api = library
+        .version
+        .split('.')
+        .nth(1)
+        .expect("libplacebo API version");
+    fs::write(
+        output.join("aliases.rs"),
+        format!("pub use pl_log_create_{api} as pl_log_create;\n"),
+    )
+    .expect("write versioned log constructor alias");
 }

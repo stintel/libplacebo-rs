@@ -2,19 +2,19 @@
 name = "libplacebo"
 version = "0.1.0"
 authors = ["Luca Barbato <lu_zero@gentoo.org>"]
-edition = "2018"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/rust-av/libplacebo-rs"
+autoexamples = false
+
+[lib]
+path = "src/modern.rs"
 
 [dependencies]
-libplacebo-sys = { path="libplacebo-sys" }
-paste = "0.1"
-
-[dev-dependencies]
-structopt = "0.3"
-
-[dev-dependencies.sdl2]
-version = "0.33.0"
-default-features = false
-features = ["image"]
+libplacebo-sys = { path = "libplacebo-sys" }
+anyhow = "1"
+gbm = { version = "0.18.0", default-features = false, features = ["drm-support"] }
+nix = { version = "0.30.1", default-features = false, features = ["fs"] }
 
 [workspace]
 members = ["libplacebo-sys"]
