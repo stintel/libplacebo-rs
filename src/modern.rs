@@ -239,7 +239,7 @@ struct Device {
     gpu: ffi::pl_gpu,
     renderer: ffi::pl_renderer,
     dispatch: ffi::pl_dispatch,
-    planes: [ffi::pl_tex; 3],
+    planes: [ffi::pl_tex; 2],
     gbm: Option<gbm::Device<File>>,
     // libplacebo compares this pointer when deciding whether metadata changed.
     // Allocate its replacement before dropping this box, never mutate in place.
@@ -396,7 +396,7 @@ impl Converter {
             gpu: ptr::null(),
             renderer: ptr::null_mut(),
             dispatch: ptr::null_mut(),
-            planes: [ptr::null(); 3],
+            planes: [ptr::null(); 2],
             gbm: None,
             metadata: None,
         };
@@ -452,17 +452,22 @@ impl Converter {
                 !device.renderer.is_null() && !device.dispatch.is_null(),
                 "create renderer"
             );
-            let format = ffi::pl_find_fmt(
-                device.gpu,
-                ffi::PL_FMT_UNORM,
-                1,
-                16,
-                16,
-                ffi::PL_FMT_CAP_SAMPLEABLE | ffi::PL_FMT_CAP_STORABLE | ffi::PL_FMT_CAP_RENDERABLE,
-            );
-            ensure!(!format.is_null(), "Vulkan GPU lacks R16 storage textures");
             for (i, plane) in device.planes.iter_mut().enumerate() {
                 let shift = u32::from(i != 0);
+                let format = ffi::pl_find_fmt(
+                    device.gpu,
+                    ffi::PL_FMT_UNORM,
+                    (i + 1) as i32,
+                    16,
+                    16,
+                    ffi::PL_FMT_CAP_SAMPLEABLE
+                        | ffi::PL_FMT_CAP_STORABLE
+                        | ffi::PL_FMT_CAP_RENDERABLE,
+                );
+                ensure!(
+                    !format.is_null(),
+                    "Vulkan GPU lacks R16/RG16 storage textures"
+                );
                 *plane = ffi::pl_tex_create(
                     device.gpu,
                     &ffi::pl_tex_params {
@@ -475,7 +480,7 @@ impl Converter {
                         ..Default::default()
                     },
                 );
-                ensure!(!plane.is_null(), "allocate R16 plane");
+                ensure!(!plane.is_null(), "allocate unpacked NV15 plane");
             }
         }
         device.gbm = Some(gbm::Device::new(file).context("create GBM output allocator")?);
@@ -673,12 +678,12 @@ impl Converter {
             // Even an error after dispatch must complete reads before returning
             // the borrowed decoder buffer to its pool.
             let result = (|| -> Result<()> {
-                for plane in 0..3 {
+                for plane in 0..2 {
                     unpack(&device, buffer, allocation, layout, plane)?;
                 }
                 device.metadata = Some(native);
                 let mut source = ffi::pl_frame {
-                    num_planes: 3,
+                    num_planes: 2,
                     repr: ffi::pl_color_repr {
                         sys: ffi::PL_COLOR_SYSTEM_DOLBYVISION,
                         levels: ffi::PL_COLOR_LEVELS_FULL,
@@ -707,10 +712,14 @@ impl Converter {
                     metadata.scene_max_pq.map_or(0.0, |v| f32::from(v) / 4095.0);
                 source.color.hdr.avg_pq_y =
                     metadata.scene_avg_pq.map_or(0.0, |v| f32::from(v) / 4095.0);
-                for (i, plane) in source.planes[..3].iter_mut().enumerate() {
+                for (i, plane) in source.planes[..2].iter_mut().enumerate() {
                     plane.texture = device.planes[i];
-                    plane.components = 1;
-                    plane.component_mapping = [i as i32, -1, -1, -1];
+                    plane.components = (i + 1) as i32;
+                    plane.component_mapping = if i == 0 {
+                        [0, -1, -1, -1]
+                    } else {
+                        [1, 2, -1, -1]
+                    };
                     if i != 0 {
                         plane.shift_x = -0.5;
                     }
@@ -822,12 +831,23 @@ unsafe fn unpack(
             num_buffer_vars: 1,
             ..Default::default()
         };
+        // Chroma stays interleaved: one invocation loads both components and
+        // writes RG16, avoiding a second pass over the same packed UV storage.
         let body = CString::new(format!(
-            "uvec2 pos = gl_GlobalInvocationID.xy;\n            if (pos.x >= {w}u || pos.y >= {h}u) return;\n            uint bit_idx = (pos.x * {step}u + {component}u) * 10u;\n            uint byte_idx = {offset}u + pos.y * {pitch}u + bit_idx / 8u;\n            uint a = (words[byte_idx / 4u] >> ((byte_idx % 4u) * 8u)) & 255u;\n            uint b = (words[(byte_idx + 1u) / 4u] >> (((byte_idx + 1u) % 4u) * 8u)) & 255u;\n            uint value = ((a | (b << 8u)) >> (bit_idx % 8u)) & 1023u;\n            color = vec4(float(value) / 65535.0, 0.0, 0.0, 1.0);",
+            "uvec2 pos = gl_GlobalInvocationID.xy;
+            if (pos.x >= {w}u || pos.y >= {h}u) return;
+            color = vec4(0.0, 0.0, 0.0, 1.0);
+            for (uint c = 0u; c < {components}u; c++) {{
+                uint bit_idx = (pos.x * {components}u + c) * 10u;
+                uint byte_idx = {offset}u + pos.y * {pitch}u + bit_idx / 8u;
+                uint a = (words[byte_idx / 4u] >> ((byte_idx % 4u) * 8u)) & 255u;
+                uint b = (words[(byte_idx + 1u) / 4u] >> (((byte_idx + 1u) % 4u) * 8u)) & 255u;
+                uint value = ((a | (b << 8u)) >> (bit_idx % 8u)) & 1023u;
+                color[c] = float(value) / 65535.0;
+            }}",
             w = layout.width >> p,
             h = layout.height >> p,
-            step = if p == 0 { 1 } else { 2 },
-            component = plane.saturating_sub(1),
+            components = p + 1,
             offset = layout.offsets[p],
             pitch = layout.pitches[p]
         ))?;
@@ -989,7 +1009,7 @@ mod gpu_tests {
             gpu: ptr::null(),
             renderer: ptr::null_mut(),
             dispatch: ptr::null_mut(),
-            planes: [ptr::null(); 3],
+            planes: [ptr::null(); 2],
             gbm: None,
             metadata: None,
         };
@@ -1010,19 +1030,19 @@ mod gpu_tests {
             device.gpu = (*device.vulkan).gpu;
             device.dispatch = ffi::pl_dispatch_create(device.log, device.gpu);
             ensure!(!device.dispatch.is_null(), "create test dispatch");
-            let format = ffi::pl_find_fmt(
-                device.gpu,
-                ffi::PL_FMT_UNORM,
-                1,
-                16,
-                16,
-                ffi::PL_FMT_CAP_SAMPLEABLE
-                    | ffi::PL_FMT_CAP_STORABLE
-                    | ffi::PL_FMT_CAP_RENDERABLE
-                    | ffi::PL_FMT_CAP_HOST_READABLE,
-            );
-            ensure!(!format.is_null(), "find test R16 format");
             for (i, plane) in device.planes.iter_mut().enumerate() {
+                let format = ffi::pl_find_fmt(
+                    device.gpu,
+                    ffi::PL_FMT_UNORM,
+                    (i + 1) as i32,
+                    16,
+                    16,
+                    ffi::PL_FMT_CAP_SAMPLEABLE
+                        | ffi::PL_FMT_CAP_STORABLE
+                        | ffi::PL_FMT_CAP_RENDERABLE
+                        | ffi::PL_FMT_CAP_HOST_READABLE,
+                );
+                ensure!(!format.is_null(), "find test R16/RG16 format");
                 let shift = u32::from(i != 0);
                 *plane = ffi::pl_tex_create(
                     device.gpu,
@@ -1050,12 +1070,13 @@ mod gpu_tests {
             );
             ensure!(!buffer.is_null(), "create test NV15 buffer");
             let result = (|| -> Result<()> {
-                for plane in 0..3 {
+                for plane in 0..2 {
                     unpack(&device, buffer, packed.len(), layout, plane)?;
                     let shift = u32::from(plane != 0);
                     let w = width >> shift;
                     let h = height >> shift;
-                    let mut values = vec![0u16; (w * h) as usize];
+                    let components = plane as u32 + 1;
+                    let mut values = vec![0u16; (w * h * components) as usize];
                     ensure!(
                         ffi::pl_tex_download(
                             device.gpu,
@@ -1069,16 +1090,15 @@ mod gpu_tests {
                     );
                     for y in 0..h {
                         for x in 0..w {
-                            let sample = if plane == 0 {
-                                x
-                            } else {
-                                x * 2 + plane as u32 - 1
-                            };
-                            let expected = ((sample * 53 + y * 97 + shift * 311) & 1023) as u16;
-                            ensure!(
-                                values[(y * w + x) as usize] == expected,
-                                "unpack mismatch at plane {plane}, {x},{y}"
-                            );
+                            for component in 0..components {
+                                let sample = x * components + component;
+                                let expected = ((sample * 53 + y * 97 + shift * 311) & 1023) as u16;
+                                ensure!(
+                                    values[((y * w + x) * components + component) as usize]
+                                        == expected,
+                                    "unpack mismatch at plane {plane}, {x},{y}, component {component}"
+                                );
+                            }
                         }
                     }
                 }
