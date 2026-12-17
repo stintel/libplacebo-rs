@@ -11,6 +11,7 @@ use std::{
     ffi::{CStr, CString, c_void},
     fmt,
     fs::File,
+    num::NonZeroUsize,
     os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
     path::Path,
     ptr,
@@ -232,6 +233,61 @@ unsafe extern "C" fn capture_native_log(
     });
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InputIdentity {
+    device: u64,
+    inode: u64,
+}
+
+impl InputIdentity {
+    fn of(fd: BorrowedFd<'_>) -> Result<Self> {
+        let stat = nix::sys::stat::fstat(fd).context("identify NV15 DMA-BUF")?;
+        Ok(Self {
+            device: stat.st_dev,
+            inode: stat.st_ino,
+        })
+    }
+}
+
+// The retained descriptor keeps the identity alive even if the decoder closes
+// its original fd. It does not retain a decoded-picture lease or prevent reuse.
+struct ImportedInput {
+    buffer: ffi::pl_buf,
+    allocation: usize,
+    _fd: OwnedFd,
+}
+
+struct ImportCache<T> {
+    capacity: NonZeroUsize,
+    entries: VecDeque<(InputIdentity, T)>,
+}
+
+impl<T> ImportCache<T> {
+    fn new(capacity: NonZeroUsize) -> Self {
+        Self {
+            capacity,
+            entries: VecDeque::new(),
+        }
+    }
+
+    fn get(&mut self, identity: InputIdentity) -> Option<&T> {
+        let index = self.entries.iter().position(|(key, _)| *key == identity)?;
+        let entry = self.entries.remove(index)?;
+        self.entries.push_back(entry);
+        self.entries.back().map(|(_, entry)| entry)
+    }
+
+    fn insert(&mut self, identity: InputIdentity, entry: T) -> Option<T> {
+        let retired = if self.entries.len() == self.capacity.get() {
+            self.entries.pop_front().map(|(_, entry)| entry)
+        } else {
+            None
+        };
+        self.entries.push_back((identity, entry));
+        retired
+    }
+}
+
 struct Device {
     log: ffi::pl_log,
     diagnostics: Box<NativeDiagnostics>,
@@ -240,6 +296,7 @@ struct Device {
     renderer: ffi::pl_renderer,
     dispatch: ffi::pl_dispatch,
     planes: [ffi::pl_tex; 2],
+    imports: ImportCache<ImportedInput>,
     gbm: Option<gbm::Device<File>>,
     // libplacebo compares this pointer when deciding whether metadata changed.
     // Allocate its replacement before dropping this box, never mutate in place.
@@ -258,6 +315,69 @@ impl Device {
         // mutation can run concurrently with this lock.
         core.lock().unwrap_or_else(|poison| poison.into_inner())
     }
+
+    fn clear_imports(&mut self) {
+        // SAFETY: callers finish GPU work before clearing retained imports.
+        unsafe {
+            for (_, mut input) in self.imports.entries.drain(..) {
+                ffi::pl_buf_destroy(self.gpu, &mut input.buffer);
+            }
+        }
+    }
+
+    fn import_input(
+        &mut self,
+        input: BorrowedFd<'_>,
+        layout: Nv15Layout,
+    ) -> Result<(ffi::pl_buf, usize)> {
+        let identity = InputIdentity::of(input)?;
+        if let Some(entry) = self.imports.get(identity) {
+            layout.validate(entry.allocation)?;
+            return Ok((entry.buffer, entry.allocation));
+        }
+        let allocation = usize::try_from(
+            nix::unistd::lseek(input, 0, nix::unistd::Whence::SeekEnd)
+                .context("query NV15 allocation length")?,
+        )
+        .context("invalid NV15 allocation length")?;
+        layout.validate(allocation)?;
+        let fd = input.try_clone_to_owned().context("retain NV15 DMA-BUF")?;
+        // SAFETY: context is locked, parameters and descriptor live through
+        // creation, and every cached import is destroyed before the device.
+        unsafe {
+            ensure!(
+                allocation <= (*self.gpu).limits.max_ssbo_size,
+                "NV15 exceeds GPU storage limit"
+            );
+            let buffer = ffi::pl_buf_create(
+                self.gpu,
+                &ffi::pl_buf_params {
+                    size: allocation,
+                    storable: true,
+                    import_handle: ffi::PL_HANDLE_DMA_BUF,
+                    shared_mem: ffi::pl_shared_mem {
+                        handle: ffi::pl_handle { fd: fd.as_raw_fd() },
+                        size: allocation,
+                        drm_format_mod: 0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            ensure!(!buffer.is_null(), "import decoder NV15 storage buffer");
+            if let Some(mut retired) = self.imports.insert(
+                identity,
+                ImportedInput {
+                    buffer,
+                    allocation,
+                    _fd: fd,
+                },
+            ) {
+                ffi::pl_buf_destroy(self.gpu, &mut retired.buffer);
+            }
+            Ok((buffer, allocation))
+        }
+    }
 }
 
 impl Drop for Device {
@@ -268,6 +388,7 @@ impl Drop for Device {
                 ffi::pl_gpu_finish(self.gpu);
             }
             if !self.gpu.is_null() {
+                self.clear_imports();
                 for plane in &mut self.planes {
                     ffi::pl_tex_destroy(self.gpu, plane);
                 }
@@ -362,7 +483,13 @@ pub struct Converter {
 impl Converter {
     /// Opens a hardware Vulkan device matching the GBM render node and creates
     /// the output pool. Failure leaves the caller's display untouched.
-    pub fn new(render_node: &Path, width: u32, height: u32, pool_size: usize) -> Result<Self> {
+    pub fn new(
+        render_node: &Path,
+        width: u32,
+        height: u32,
+        pool_size: usize,
+        capture_buffers: NonZeroUsize,
+    ) -> Result<Self> {
         ensure!(
             (2..=16).contains(&pool_size),
             "output pool must contain 2..16 buffers"
@@ -397,6 +524,7 @@ impl Converter {
             renderer: ptr::null_mut(),
             dispatch: ptr::null_mut(),
             planes: [ptr::null(); 2],
+            imports: ImportCache::new(capture_buffers),
             gbm: None,
             metadata: None,
         };
@@ -495,6 +623,11 @@ impl Converter {
             converter.targets.push(converter.allocate_target()?);
         }
         Ok(converter)
+    }
+
+    /// Releases retained decoder allocations before capture-pool teardown.
+    pub fn clear_input_imports(&mut self) {
+        Device::lock(&self.core).clear_imports();
     }
 
     fn allocate_target(&self) -> Result<Arc<Target>> {
@@ -623,12 +756,6 @@ impl Converter {
             layout.width == self.width && layout.height == self.height,
             "NV15 extent changed"
         );
-        let allocation = usize::try_from(
-            nix::unistd::lseek(input, 0, nix::unistd::Whence::SeekEnd)
-                .context("query NV15 allocation length")?,
-        )
-        .context("invalid NV15 allocation length")?;
-        layout.validate(allocation)?;
         let native = metadata.native()?;
         let target = self
             .targets
@@ -636,15 +763,12 @@ impl Converter {
             .find(|slot| Arc::strong_count(slot) == 1)
             .context("all converted output buffers are still leased")?;
         let mut device = Device::lock(&self.core);
+        let (buffer, allocation) = device.import_input(input, layout)?;
         let mut state = target.state.lock().unwrap_or_else(|p| p.into_inner());
         // SAFETY: the caller's borrowed fd lives through GPU completion, all
         // native pointers are retained and locked, and validated layouts bound
         // every shader load. Target uniqueness prevents external scanout races.
         unsafe {
-            ensure!(
-                allocation <= (*device.gpu).limits.max_ssbo_size,
-                "NV15 exceeds GPU storage limit"
-            );
             if state.held {
                 ffi::pl_vulkan_release_ex(
                     device.gpu,
@@ -657,24 +781,6 @@ impl Converter {
                 );
                 state.held = false;
             }
-            let mut buffer = ffi::pl_buf_create(
-                device.gpu,
-                &ffi::pl_buf_params {
-                    size: allocation,
-                    storable: true,
-                    import_handle: ffi::PL_HANDLE_DMA_BUF,
-                    shared_mem: ffi::pl_shared_mem {
-                        handle: ffi::pl_handle {
-                            fd: input.as_raw_fd(),
-                        },
-                        size: allocation,
-                        drm_format_mod: 0,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-            );
-            ensure!(!buffer.is_null(), "import decoder NV15 storage buffer");
             // Even an error after dispatch must complete reads before returning
             // the borrowed decoder buffer to its pool.
             let result = (|| -> Result<()> {
@@ -779,9 +885,16 @@ impl Converter {
                 state.held = true;
                 Ok(())
             })();
+            // Return shared-buffer ownership to the decoder before allowing
+            // capture reuse. The next unpack implicitly acquires it again.
+            let exported = ffi::pl_buf_export(device.gpu, buffer);
             ffi::pl_gpu_finish(device.gpu);
-            ffi::pl_buf_destroy(device.gpu, &mut buffer);
+            if !exported {
+                // A failed ownership transfer must not survive as a cache hit.
+                device.clear_imports();
+            }
             result?;
+            ensure!(exported, "return NV15 storage to decoder ownership");
             let wait = ffi::VkSemaphoreWaitInfo {
                 sType: ffi::VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
                 semaphoreCount: 1,
@@ -889,6 +1002,44 @@ unsafe fn unpack(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn import_cache_reuses_identity_and_evicts_the_least_recent_allocation() {
+        let key = |inode| InputIdentity { device: 7, inode };
+        let mut cache = ImportCache::new(NonZeroUsize::new(2).unwrap());
+        assert_eq!(cache.insert(key(1), "first"), None);
+        assert_eq!(cache.insert(key(2), "second"), None);
+        assert_eq!(cache.get(key(1)), Some(&"first"));
+        assert_eq!(cache.insert(key(3), "third"), Some("second"));
+        assert!(cache.get(key(2)).is_none());
+        assert!(
+            cache
+                .get(InputIdentity {
+                    device: 8,
+                    inode: 1
+                })
+                .is_none()
+        );
+        assert_eq!(cache.entries.len(), 2);
+    }
+
+    #[test]
+    fn input_identity_survives_descriptor_duplication() -> Result<()> {
+        let original = nix::sys::memfd::memfd_create(
+            c"input-identity",
+            nix::sys::memfd::MFdFlags::MFD_CLOEXEC,
+        )?;
+        let duplicate = original.try_clone()?;
+        let other = nix::sys::memfd::memfd_create(
+            c"input-identity",
+            nix::sys::memfd::MFdFlags::MFD_CLOEXEC,
+        )?;
+        let identity = InputIdentity::of(original.as_fd())?;
+        drop(original);
+        assert_eq!(identity, InputIdentity::of(duplicate.as_fd())?);
+        assert_ne!(identity, InputIdentity::of(other.as_fd())?);
+        Ok(())
+    }
+
     #[test]
     fn native_diagnostics_keep_bounded_recent_unicode_messages() {
         let diagnostics = NativeDiagnostics::default();
@@ -1010,6 +1161,7 @@ mod gpu_tests {
             renderer: ptr::null_mut(),
             dispatch: ptr::null_mut(),
             planes: [ptr::null(); 2],
+            imports: ImportCache::new(NonZeroUsize::new(1).unwrap()),
             gbm: None,
             metadata: None,
         };
