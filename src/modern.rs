@@ -297,6 +297,8 @@ struct Device {
     dispatch: ffi::pl_dispatch,
     planes: [ffi::pl_tex; 2],
     imports: ImportCache<ImportedInput>,
+    in_flight: bool,
+    clear_imports_pending: bool,
     gbm: Option<gbm::Device<File>>,
     // libplacebo compares this pointer when deciding whether metadata changed.
     // Allocate its replacement before dropping this box, never mutate in place.
@@ -317,6 +319,11 @@ impl Device {
     }
 
     fn clear_imports(&mut self) {
+        if self.in_flight {
+            self.clear_imports_pending = true;
+            return;
+        }
+        self.clear_imports_pending = false;
         // SAFETY: callers finish GPU work before clearing retained imports.
         unsafe {
             for (_, mut input) in self.imports.entries.drain(..) {
@@ -469,10 +476,80 @@ impl RenderedFrame {
     }
 }
 
+/// An in-flight conversion that owns its decoder input until GPU completion.
+/// It exposes no scanout descriptor until `wait` confirms external ownership.
+/// Dropping it drains the work before releasing the input, including on errors.
+#[must_use = "wait for conversion before submitting its output to KMS"]
+pub struct PendingFrame<I> {
+    target: Arc<Target>,
+    buffer: ffi::pl_buf,
+    input: Option<I>,
+    completed: bool,
+}
+
+impl<I> PendingFrame<I> {
+    fn complete(&mut self) -> Result<()> {
+        if self.completed {
+            return Ok(());
+        }
+        let mut device = Device::lock(&self.target.core);
+        let state = self.target.state.lock().unwrap_or_else(|p| p.into_inner());
+        // SAFETY: this guard retains the input, target, semaphore and context.
+        // Only one conversion may be submitted, so its input import cannot be
+        // evicted. Explicit flush at submission makes semaphore waits progress.
+        let status = unsafe {
+            let wait = ffi::VkSemaphoreWaitInfo {
+                sType: ffi::VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+                semaphoreCount: 1,
+                pSemaphores: &state.semaphore,
+                pValues: &state.value,
+                ..Default::default()
+            };
+            let status = ffi::vkWaitSemaphores((*device.vulkan).device, &wait, u64::MAX);
+            if status == ffi::VK_SUCCESS {
+                // Buffer export can be on a different queue from RGB output.
+                // Both must finish before the decoder may overwrite its input.
+                while ffi::pl_buf_poll(device.gpu, self.buffer, u64::MAX) {}
+            } else {
+                // On device failure, retain the old conservative cleanup path.
+                ffi::pl_gpu_finish(device.gpu);
+            }
+            status
+        };
+        self.completed = true;
+        device.in_flight = false;
+        if device.clear_imports_pending {
+            device.clear_imports();
+        }
+        drop(state);
+        drop(device);
+        // Release decoder ownership only after both GPU completion conditions.
+        drop(self.input.take());
+        ensure!(
+            status == ffi::VK_SUCCESS,
+            "wait for converted image ownership: Vulkan status {status}"
+        );
+        Ok(())
+    }
+
+    /// Waits for this picture's output semaphore and input ownership transfer.
+    /// Other CPU preparation can run between submission and this call.
+    pub fn wait(mut self) -> Result<RenderedFrame> {
+        self.complete()?;
+        Ok(RenderedFrame(Arc::clone(&self.target)))
+    }
+}
+
+impl<I> Drop for PendingFrame<I> {
+    fn drop(&mut self) {
+        let _ = self.complete();
+    }
+}
+
 /// GPU converter with a fixed number of leased output allocations.
 ///
-/// Conversion completes GPU work and transfers external queue ownership before
-/// returning. The caller must keep the decoder allocation alive during render.
+/// Submission permits CPU preparation to overlap GPU work. A pending frame
+/// retains the input until completion; finished leases retain scanout outputs.
 pub struct Converter {
     core: Arc<Mutex<Device>>,
     targets: Vec<Arc<Target>>,
@@ -525,6 +602,8 @@ impl Converter {
             dispatch: ptr::null_mut(),
             planes: [ptr::null(); 2],
             imports: ImportCache::new(capture_buffers),
+            in_flight: false,
+            clear_imports_pending: false,
             gbm: None,
             metadata: None,
         };
@@ -626,6 +705,7 @@ impl Converter {
     }
 
     /// Releases retained decoder allocations before capture-pool teardown.
+    /// If a conversion is pending, defers release until its completion.
     pub fn clear_input_imports(&mut self) {
         Device::lock(&self.core).clear_imports();
     }
@@ -752,6 +832,19 @@ impl Converter {
         layout: Nv15Layout,
         metadata: &DolbyVisionMetadata,
     ) -> Result<RenderedFrame> {
+        self.submit(input.try_clone_to_owned()?, layout, metadata)?
+            .wait()
+    }
+
+    /// Submits one picture without waiting for GPU completion. The supplied
+    /// input owner must prevent decoder reuse while it is retained by the
+    /// pending frame. Only one conversion may be pending on this converter.
+    pub fn submit<I: AsFd + 'static>(
+        &mut self,
+        input: I,
+        layout: Nv15Layout,
+        metadata: &DolbyVisionMetadata,
+    ) -> Result<PendingFrame<I>> {
         ensure!(
             layout.width == self.width && layout.height == self.height,
             "NV15 extent changed"
@@ -763,10 +856,14 @@ impl Converter {
             .find(|slot| Arc::strong_count(slot) == 1)
             .context("all converted output buffers are still leased")?;
         let mut device = Device::lock(&self.core);
-        let (buffer, allocation) = device.import_input(input, layout)?;
+        ensure!(
+            !device.in_flight,
+            "a Profile 5 conversion is already pending"
+        );
+        let (buffer, allocation) = device.import_input(input.as_fd(), layout)?;
         let mut state = target.state.lock().unwrap_or_else(|p| p.into_inner());
-        // SAFETY: the caller's borrowed fd lives through GPU completion, all
-        // native pointers are retained and locked, and validated layouts bound
+        // SAFETY: input ownership lives through GPU completion, all native
+        // pointers are retained and locked, and validated layouts bound
         // every shader load. Target uniqueness prevents external scanout races.
         unsafe {
             if state.held {
@@ -885,29 +982,25 @@ impl Converter {
                 state.held = true;
                 Ok(())
             })();
-            // Return shared-buffer ownership to the decoder before allowing
-            // capture reuse. The next unpack implicitly acquires it again.
+            // Return shared-buffer ownership before the decoder can reuse it.
             let exported = ffi::pl_buf_export(device.gpu, buffer);
-            ffi::pl_gpu_finish(device.gpu);
-            if !exported {
-                // A failed ownership transfer must not survive as a cache hit.
-                device.clear_imports();
+            if result.is_err() || !exported {
+                ffi::pl_gpu_finish(device.gpu);
+                if !exported {
+                    device.clear_imports();
+                }
+                result?;
+                ensure!(exported, "return NV15 storage to decoder ownership");
             }
-            result?;
-            ensure!(exported, "return NV15 storage to decoder ownership");
-            let wait = ffi::VkSemaphoreWaitInfo {
-                sType: ffi::VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-                semaphoreCount: 1,
-                pSemaphores: &state.semaphore,
-                pValues: &state.value,
-                ..Default::default()
-            };
-            ensure!(
-                ffi::vkWaitSemaphores((*device.vulkan).device, &wait, 0) == ffi::VK_SUCCESS,
-                "converted image ownership semaphore did not complete"
-            );
+            ffi::pl_gpu_flush(device.gpu);
         }
-        Ok(RenderedFrame(Arc::clone(target)))
+        device.in_flight = true;
+        Ok(PendingFrame {
+            target: Arc::clone(target),
+            buffer,
+            input: Some(input),
+            completed: false,
+        })
     }
 }
 
@@ -1127,6 +1220,257 @@ mod tests {
 mod gpu_tests {
     use super::*;
 
+    struct CheckedInput {
+        device: ffi::VkDevice,
+        semaphore: ffi::VkSemaphore,
+        released: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Drop for CheckedInput {
+        fn drop(&mut self) {
+            let value = 1;
+            let wait = ffi::VkSemaphoreWaitInfo {
+                sType: ffi::VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+                semaphoreCount: 1,
+                pSemaphores: &self.semaphore,
+                pValues: &value,
+                ..Default::default()
+            };
+            // SAFETY: PendingFrame drops its input before its target/context.
+            assert_eq!(
+                unsafe { ffi::vkWaitSemaphores(self.device, &wait, 0) },
+                ffi::VK_SUCCESS
+            );
+            self.released
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn pending_upload() -> Result<(
+        PendingFrame<CheckedInput>,
+        Arc<std::sync::atomic::AtomicBool>,
+    )> {
+        let mut device = Device {
+            log: ptr::null(),
+            diagnostics: Box::default(),
+            vulkan: ptr::null(),
+            gpu: ptr::null(),
+            renderer: ptr::null_mut(),
+            dispatch: ptr::null_mut(),
+            planes: [ptr::null(); 2],
+            imports: ImportCache::new(NonZeroUsize::new(1).unwrap()),
+            in_flight: false,
+            clear_imports_pending: false,
+            gbm: None,
+            metadata: None,
+        };
+        // SAFETY: this fixture owns all GPU resources. The target owns the
+        // texture/semaphore and Device owns the upload buffer after insertion.
+        unsafe {
+            device.vulkan = ffi::pl_vulkan_create(
+                ptr::null(),
+                &ffi::pl_vulkan_params {
+                    allow_software: true,
+                    ..ffi::pl_vulkan_default_params
+                },
+            );
+            ensure!(!device.vulkan.is_null(), "create asynchronous test device");
+            device.gpu = (*device.vulkan).gpu;
+            let format = ffi::pl_find_fmt(
+                device.gpu,
+                ffi::PL_FMT_UNORM,
+                4,
+                8,
+                8,
+                ffi::PL_FMT_CAP_SAMPLEABLE | ffi::PL_FMT_CAP_HOST_READABLE,
+            );
+            ensure!(!format.is_null(), "find asynchronous test texture format");
+            let mut texture = ffi::pl_tex_create(
+                device.gpu,
+                &ffi::pl_tex_params {
+                    w: 16,
+                    h: 16,
+                    format,
+                    sampleable: true,
+                    host_writable: true,
+                    host_readable: true,
+                    export_handle: ffi::PL_HANDLE_FD,
+                    ..Default::default()
+                },
+            );
+            ensure!(!texture.is_null(), "create asynchronous test texture");
+            let semaphore = ffi::pl_vulkan_sem_create(
+                device.gpu,
+                &ffi::pl_vulkan_sem_params {
+                    type_: ffi::VK_SEMAPHORE_TYPE_TIMELINE,
+                    ..Default::default()
+                },
+            );
+            if semaphore.is_null() {
+                ffi::pl_tex_destroy(device.gpu, &mut texture);
+                bail!("create asynchronous test semaphore");
+            }
+            let bytes = [0x5a_u8; 16 * 16 * 4];
+            let buffer = ffi::pl_buf_create(
+                device.gpu,
+                &ffi::pl_buf_params {
+                    size: bytes.len(),
+                    export_handle: ffi::PL_HANDLE_FD,
+                    initial_data: bytes.as_ptr().cast(),
+                    ..Default::default()
+                },
+            );
+            let fd = nix::sys::memfd::memfd_create(
+                c"pending-upload",
+                nix::sys::memfd::MFdFlags::MFD_CLOEXEC,
+            )?;
+            device.imports.insert(
+                InputIdentity::of(fd.as_fd())?,
+                ImportedInput {
+                    buffer,
+                    allocation: bytes.len(),
+                    _fd: fd.try_clone()?,
+                },
+            );
+            let vk_device = (*device.vulkan).device;
+            let core = Arc::new(Mutex::new(device));
+            let target = Arc::new(Target {
+                core: Arc::clone(&core),
+                fd,
+                layout: OutputLayout {
+                    width: 16,
+                    height: 16,
+                    pitch: 64,
+                    fourcc: 0,
+                    modifier: 0,
+                    allocation_bytes: bytes.len() as u64,
+                },
+                state: Mutex::new(TargetState {
+                    texture,
+                    semaphore,
+                    value: 1,
+                    held: false,
+                    bo: None,
+                }),
+            });
+            let mut device = Device::lock(&core);
+            ensure!(!buffer.is_null(), "create asynchronous test upload buffer");
+            ensure!(
+                ffi::pl_tex_upload(
+                    device.gpu,
+                    &ffi::pl_tex_transfer_params {
+                        tex: texture,
+                        buf: buffer,
+                        ..Default::default()
+                    }
+                ),
+                "submit asynchronous test upload"
+            );
+            ensure!(
+                ffi::pl_vulkan_hold_ex(
+                    device.gpu,
+                    &ffi::pl_vulkan_hold_params {
+                        tex: texture,
+                        layout: ffi::VK_IMAGE_LAYOUT_GENERAL,
+                        qf: ffi::VK_QUEUE_FAMILY_EXTERNAL as u32,
+                        semaphore: ffi::pl_vulkan_sem {
+                            sem: semaphore,
+                            value: 1
+                        },
+                        ..Default::default()
+                    }
+                ),
+                "submit asynchronous test ownership transfer"
+            );
+            target.state.lock().unwrap().held = true;
+            ensure!(
+                ffi::pl_buf_export(device.gpu, buffer),
+                "export asynchronous test input"
+            );
+            ffi::pl_gpu_flush(device.gpu);
+            device.in_flight = true;
+            let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            Ok((
+                PendingFrame {
+                    target,
+                    buffer,
+                    completed: false,
+                    input: Some(CheckedInput {
+                        device: vk_device,
+                        semaphore,
+                        released: Arc::clone(&released),
+                    }),
+                },
+                released,
+            ))
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan implementation; explicitly runnable on llvmpipe"]
+    fn gpu_pending_wait_retains_input_and_produces_finished_pixels() -> Result<()> {
+        let (pending, released) = pending_upload()?;
+        assert!(!released.load(std::sync::atomic::Ordering::Acquire));
+        let frame = pending.wait()?;
+        assert!(released.load(std::sync::atomic::Ordering::Acquire));
+        let device = Device::lock(&frame.0.core);
+        assert!(!device.in_flight);
+        let mut state = frame.0.state.lock().unwrap();
+        let mut bytes = [0_u8; 16 * 16 * 4];
+        // SAFETY: wait confirmed the ownership transfer; fixture has no KMS
+        // user. Acquire the texture back before downloading its contents.
+        unsafe {
+            ffi::pl_vulkan_release_ex(
+                device.gpu,
+                &ffi::pl_vulkan_release_params {
+                    tex: state.texture,
+                    layout: ffi::VK_IMAGE_LAYOUT_GENERAL,
+                    qf: ffi::VK_QUEUE_FAMILY_EXTERNAL as u32,
+                    ..Default::default()
+                },
+            );
+            state.held = false;
+            ensure!(
+                ffi::pl_tex_download(
+                    device.gpu,
+                    &ffi::pl_tex_transfer_params {
+                        tex: state.texture,
+                        ptr: bytes.as_mut_ptr().cast(),
+                        ..Default::default()
+                    }
+                ),
+                "download asynchronous test output"
+            );
+        }
+        assert_eq!(bytes, [0x5a_u8; 16 * 16 * 4]);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan implementation; explicitly runnable on llvmpipe"]
+    fn gpu_pending_drop_drains_before_input_release_and_deferred_cache_clear() -> Result<()> {
+        let (pending, released) = pending_upload()?;
+        let core = Arc::clone(&pending.target.core);
+        {
+            let mut device = Device::lock(&core);
+            device.clear_imports();
+            assert!(device.clear_imports_pending);
+            assert_eq!(device.imports.entries.len(), 1);
+        }
+        // Simulate early return from CPU overlay preparation. No explicit wait.
+        let failed = (|| -> Result<()> {
+            let _pending = pending;
+            bail!("overlay preparation failed");
+        })();
+        assert!(failed.is_err());
+        assert!(released.load(std::sync::atomic::Ordering::Acquire));
+        let device = Device::lock(&core);
+        assert!(!device.in_flight);
+        assert!(!device.clear_imports_pending);
+        assert!(device.imports.entries.is_empty());
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires a Vulkan implementation; explicitly runnable on llvmpipe"]
     fn gpu_unpack_matches_padded_nv15() -> Result<()> {
@@ -1162,6 +1506,8 @@ mod gpu_tests {
             dispatch: ptr::null_mut(),
             planes: [ptr::null(); 2],
             imports: ImportCache::new(NonZeroUsize::new(1).unwrap()),
+            in_flight: false,
+            clear_imports_pending: false,
             gbm: None,
             metadata: None,
         };

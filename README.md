@@ -26,16 +26,26 @@ imports the same allocation and modifier using its A2B10G10R10 view; KMS
 ignores the unused alpha bits. There is no implicit layout fallback.
 
 Output slots cannot be reused until all external frame leases are dropped.
-Every successful conversion transfers Vulkan image ownership to the external
-queue family and confirms its timeline semaphore before returning. Dropping
-an input borrow is safe after either success or an ordinary error because GPU
-reads finish before returning. The context outlives all output leases. Native
-access and destruction are serialized by the context mutex; the selected GPU
-must report thread safety and match the supplied GBM render node.
+`submit` returns a pending frame that owns the decoder input while the GPU
+works. CPU overlay preparation can run before `wait` confirms the output
+ownership semaphore and input-buffer export. Dropping a pending frame also
+waits before releasing decoder ownership. Only one conversion may be pending;
+`render` remains a synchronous convenience wrapper. Native access and
+resource destruction are serialized by the context mutex, which outlives all
+pending and finished frames. The selected GPU must report thread safety and
+match the supplied GBM render node.
+
+Decoder imports are cached by device/inode, with capacity supplied from the
+allocated capture pool. Retained descriptors keep allocation identities alive
+without holding decoded-picture leases. Input buffers are exported back to
+external ownership after each use, allowing safe decoder writes before the
+next implicit Vulkan acquisition. Explicit cache cleanup releases idle imports
+and defers any pending input release until its GPU work completes.
 
 This API does not change KMS, decode video, parse container files, or resolve
 RPU references. The caller must retire output leases on replacing page flips.
-It must keep the decoder allocation stable for the duration of `render`.
+It must supply an input owner that prevents decoder reuse until the pending
+frame releases it, or keep the allocation stable throughout `render`.
 No CPU renderer or FFmpeg playback dependency is included. Hardware failures
 and exhausted output pools return errors instead of overwriting live output.
 
