@@ -14,7 +14,7 @@ path = "src/modern.rs"
 libplacebo-sys = { path = "libplacebo-sys" }
 anyhow = "1"
 gbm = { version = "0.18.0", default-features = false, features = ["drm-support"] }
-nix = { version = "0.30.1", default-features = false, features = ["fs"] }
+nix = { version = "0.32.0", default-features = false, features = ["fs"] }
 
 [workspace]
 members = ["libplacebo-sys"]

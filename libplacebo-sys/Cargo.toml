@@ -9,5 +9,5 @@ autoexamples = false
 license = "MIT"
 
 [build-dependencies]
-bindgen = "0.72.1"
+bindgen = "0.73.2"
 pkg-config = "0.3"
