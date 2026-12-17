@@ -7,7 +7,8 @@
 use anyhow::{Context, Result, bail, ensure};
 use libplacebo_sys as ffi;
 use std::{
-    ffi::CString,
+    collections::VecDeque,
+    ffi::{CStr, CString, c_void},
     fmt,
     fs::File,
     os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
@@ -179,8 +180,61 @@ pub struct OutputLayout {
     pub allocation_bytes: u64,
 }
 
+const NATIVE_LOG_MESSAGES: usize = 16;
+const NATIVE_LOG_CHARS: usize = 512;
+
+#[derive(Default)]
+struct NativeDiagnostics(Mutex<VecDeque<String>>);
+
+impl NativeDiagnostics {
+    fn record(&self, level: ffi::pl_log_level, message: &str) {
+        let mut messages = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if messages.len() == NATIVE_LOG_MESSAGES {
+            messages.pop_front();
+        }
+        let bounded: String = message.chars().take(NATIVE_LOG_CHARS).collect();
+        messages.push_back(format!("[{level}] {bounded}"));
+    }
+
+    fn clear(&self) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    }
+
+    fn summary(&self) -> String {
+        let messages = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if messages.is_empty() {
+            return "libplacebo supplied no native diagnostic".to_owned();
+        }
+        messages
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+unsafe extern "C" fn capture_native_log(
+    private: *mut c_void,
+    level: ffi::pl_log_level,
+    message: *const std::ffi::c_char,
+) {
+    // Never unwind across the C ABI, including if a future record operation
+    // panics. This lock is independent of the Device lock held by the caller.
+    let _ = std::panic::catch_unwind(|| {
+        if private.is_null() || message.is_null() {
+            return;
+        }
+        // SAFETY: Device retains the boxed callback state until after log
+        // destruction. libplacebo supplies a valid NUL-terminated message.
+        let diagnostics = unsafe { &*private.cast::<NativeDiagnostics>() };
+        let message = unsafe { CStr::from_ptr(message) };
+        diagnostics.record(level, &message.to_string_lossy());
+    });
+}
+
 struct Device {
     log: ffi::pl_log,
+    diagnostics: Box<NativeDiagnostics>,
     vulkan: ffi::pl_vulkan,
     gpu: ffi::pl_gpu,
     renderer: ffi::pl_renderer,
@@ -200,8 +254,8 @@ unsafe impl Send for Device {}
 impl Device {
     fn lock(core: &Mutex<Self>) -> MutexGuard<'_, Self> {
         // Retaining native resources after a Rust panic is preferable to leaking
-        // them; no native callback enters Rust, and no partial public mutation
-        // can run concurrently with this lock.
+        // them; native logging uses its own lock, and no partial public
+        // mutation can run concurrently with this lock.
         core.lock().unwrap_or_else(|poison| poison.into_inner())
     }
 }
@@ -337,6 +391,7 @@ impl Converter {
         let node = nix::sys::stat::fstat(&file).context("identify Vulkan render node")?;
         let mut device = Device {
             log: ptr::null(),
+            diagnostics: Box::default(),
             vulkan: ptr::null(),
             gpu: ptr::null(),
             renderer: ptr::null_mut(),
@@ -352,7 +407,8 @@ impl Converter {
                 ffi::PL_API_VER as i32,
                 &ffi::pl_log_params {
                     log_level: ffi::PL_LOG_WARN,
-                    ..Default::default()
+                    log_cb: Some(capture_native_log),
+                    log_priv: (&mut *device.diagnostics as *mut NativeDiagnostics).cast(),
                 },
             );
             ensure!(!device.log.is_null(), "create libplacebo log");
@@ -494,6 +550,17 @@ impl Converter {
                     && (*format).caps & ffi::PL_FMT_CAP_RENDERABLE != 0,
                 "RGB10 output format unavailable"
             );
+            ensure!(
+                ffi::pl_fmt_has_modifier(format, layout.modifier),
+                "RGB10 Vulkan format does not advertise requested modifier {:#018x}; \
+                 layout={layout:?}. On PanVK, enable PANVK_DEBUG=wsi_afbc before \
+                 starting the receiver to expose AFBC DMA-BUF imports",
+                layout.modifier,
+            );
+            device.diagnostics.clear();
+            // Unsupported Vulkan image configurations are logged at DEBUG.
+            // Capture only this synchronous import, then restore normal level.
+            ffi::pl_log_level_update(device.log, ffi::PL_LOG_DEBUG);
             state.texture = ffi::pl_tex_create(
                 device.gpu,
                 &ffi::pl_tex_params {
@@ -512,7 +579,12 @@ impl Converter {
                     ..Default::default()
                 },
             );
-            ensure!(!state.texture.is_null(), "import RGB10 GBM texture");
+            ffi::pl_log_level_update(device.log, ffi::PL_LOG_WARN);
+            ensure!(
+                !state.texture.is_null(),
+                "import RGB10 GBM texture: layout={layout:?}; native: {}",
+                device.diagnostics.summary(),
+            );
             state.semaphore = ffi::pl_vulkan_sem_create(
                 device.gpu,
                 &ffi::pl_vulkan_sem_params {
@@ -798,6 +870,52 @@ unsafe fn unpack(
 mod tests {
     use super::*;
     #[test]
+    fn native_diagnostics_keep_bounded_recent_unicode_messages() {
+        let diagnostics = NativeDiagnostics::default();
+        for i in 0..NATIVE_LOG_MESSAGES + 3 {
+            diagnostics.record(
+                ffi::PL_LOG_DEBUG,
+                &format!("entry-{i}: {}", "é".repeat(2000)),
+            );
+        }
+        let messages = diagnostics.0.lock().unwrap();
+        assert_eq!(messages.len(), NATIVE_LOG_MESSAGES);
+        assert!(messages.front().unwrap().contains("entry-3:"));
+        assert!(
+            messages
+                .iter()
+                .all(|m| m.chars().count() <= NATIVE_LOG_CHARS + 4)
+        );
+        drop(messages);
+        diagnostics.clear();
+        assert_eq!(
+            diagnostics.summary(),
+            "libplacebo supplied no native diagnostic"
+        );
+    }
+
+    #[test]
+    fn native_callback_copies_messages_without_reentering_device_lock() {
+        let mut diagnostics = Box::<NativeDiagnostics>::default();
+        let message = CString::new("Texture creation failed: not supported").unwrap();
+        // SAFETY: both allocations outlive the synchronous callback.
+        unsafe {
+            capture_native_log(
+                (&mut *diagnostics as *mut NativeDiagnostics).cast(),
+                ffi::PL_LOG_DEBUG,
+                message.as_ptr(),
+            );
+            capture_native_log(ptr::null_mut(), ffi::PL_LOG_DEBUG, message.as_ptr());
+        }
+        drop(message);
+        assert!(
+            diagnostics
+                .summary()
+                .contains("Texture creation failed: not supported")
+        );
+    }
+
+    #[test]
     fn rejects_nv15_overlaps_short_buffers_and_bad_rows() {
         let valid = Nv15Layout {
             width: 64,
@@ -866,6 +984,7 @@ mod gpu_tests {
         }
         let mut device = Device {
             log: ptr::null(),
+            diagnostics: Box::default(),
             vulkan: ptr::null(),
             gpu: ptr::null(),
             renderer: ptr::null_mut(),
