@@ -42,6 +42,14 @@ external ownership after each use, allowing safe decoder writes before the
 next implicit Vulkan acquisition. Explicit cache cleanup releases idle imports
 and defers any pending input release until its GPU work completes.
 
+`gpu_timing_snapshot` copies bounded asynchronous GPU timing summaries for
+NV15 luma, interleaved chroma and individual renderer shaders. Each summary
+describes a delayed rolling window of at most 256 results, not the current
+picture or a cumulative GPU duration. Missing timer results are explicit.
+The callback stores at most 16 shader variants and counts further dispatches
+without growing storage. Snapshots perform no GPU operation or wait, and the
+separate callback state remains alive through native resource destruction.
+
 This API does not change KMS, decode video, parse container files, or resolve
 RPU references. The caller must retire output leases on replacing page flips.
 It must supply an input owner that prevents decoder reuse until the pending

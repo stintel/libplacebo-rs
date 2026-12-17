@@ -4,6 +4,10 @@
 //! serialized, imported descriptors are borrowed only while their owners live,
 //! and output leases prevent reuse while an external display owns a picture.
 
+#[path = "gpu_timing.rs"]
+mod gpu_timing;
+pub use gpu_timing::{GpuPassKind, GpuPassTiming, GpuTimingSnapshot, GpuTimingWindow};
+
 use anyhow::{Context, Result, bail, ensure};
 use libplacebo_sys as ffi;
 use std::{
@@ -291,6 +295,8 @@ impl<T> ImportCache<T> {
 struct Device {
     log: ffi::pl_log,
     diagnostics: Box<NativeDiagnostics>,
+    // Box addresses stay stable through moves and all native destruction.
+    gpu_timings: Box<gpu_timing::TimingCapture>,
     vulkan: ffi::pl_vulkan,
     gpu: ffi::pl_gpu,
     renderer: ffi::pl_renderer,
@@ -596,6 +602,7 @@ impl Converter {
         let mut device = Device {
             log: ptr::null(),
             diagnostics: Box::default(),
+            gpu_timings: Box::default(),
             vulkan: ptr::null(),
             gpu: ptr::null(),
             renderer: ptr::null_mut(),
@@ -708,6 +715,12 @@ impl Converter {
     /// If a conversion is pending, defers release until its completion.
     pub fn clear_input_imports(&mut self) {
         Device::lock(&self.core).clear_imports();
+    }
+
+    /// Copies already available, delayed GPU timing summaries. This performs
+    /// no GPU operation or wait. Statistics reset when the converter is rebuilt.
+    pub fn gpu_timing_snapshot(&self) -> GpuTimingSnapshot {
+        Device::lock(&self.core).gpu_timings.snapshot()
     }
 
     fn allocate_target(&self) -> Result<Arc<Target>> {
@@ -953,6 +966,8 @@ impl Converter {
                 let params = ffi::pl_render_params {
                     dither_params: ptr::null(),
                     peak_detect_params: ptr::null(),
+                    info_callback: Some(gpu_timing::capture_render),
+                    info_priv: ptr::from_ref(&*device.gpu_timings).cast_mut().cast(),
                     ..ffi::pl_render_default_params
                 };
                 ensure!(
@@ -1077,6 +1092,19 @@ unsafe fn unpack(
             ffi::pl_dispatch_abort(device.dispatch, &mut shader);
             bail!("generate NV15 unpack shader");
         }
+        // Callback state outlives the dispatch and owns no native resources.
+        // v7.351 dispatch.c run_pass() queries this shader's own pass->timer
+        // and invokes its callback inline before pl_dispatch_finish returns.
+        // Delayed samples therefore retain this pass's luma/chroma category.
+        ffi::pl_dispatch_callback(
+            device.dispatch,
+            ptr::from_ref(&*device.gpu_timings).cast_mut().cast(),
+            Some(if plane == 0 {
+                gpu_timing::capture_luma
+            } else {
+                gpu_timing::capture_chroma
+            }),
+        );
         ensure!(
             ffi::pl_dispatch_finish(
                 device.dispatch,
@@ -1253,6 +1281,7 @@ mod gpu_tests {
         let mut device = Device {
             log: ptr::null(),
             diagnostics: Box::default(),
+            gpu_timings: Box::default(),
             vulkan: ptr::null(),
             gpu: ptr::null(),
             renderer: ptr::null_mut(),
@@ -1500,6 +1529,7 @@ mod gpu_tests {
         let mut device = Device {
             log: ptr::null(),
             diagnostics: Box::default(),
+            gpu_timings: Box::default(),
             vulkan: ptr::null(),
             gpu: ptr::null(),
             renderer: ptr::null_mut(),
@@ -1604,6 +1634,15 @@ mod gpu_tests {
             })();
             ffi::pl_gpu_finish(device.gpu);
             ffi::pl_buf_destroy(device.gpu, &mut buffer);
+            if result.is_ok() {
+                let timings = device.gpu_timings.snapshot();
+                let passes: Vec<_> = timings.passes().collect();
+                assert_eq!(passes.len(), 2);
+                assert_eq!(passes[0].kind, GpuPassKind::Nv15Luma);
+                assert_eq!(passes[1].kind, GpuPassKind::Nv15Chroma);
+                assert!(passes.iter().all(|pass| pass.dispatches == 1));
+                assert_eq!(timings.invalid_callbacks, 0);
+            }
             result
         }
     }
