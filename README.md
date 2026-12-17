@@ -20,6 +20,10 @@ Vulkan development headers. The modern wrapper owns Vulkan, GBM, textures and
 semaphores; callers only see checked value types and frame leases. It imports
 linear decoder NV15 without CPU mapping, unpacks samples in compute shaders,
 and renders resolved Profile 5 metadata into full-range BT.2020/PQ RGB10.
+Outputs use opaque XB30 with AFBC 16x16/YTR/SPARSE, an explicit RK3588
+scanout layout. Linear RGB10 is not scanout-capable on this target. Vulkan
+imports the same allocation and modifier using its A2B10G10R10 view; KMS
+ignores the unused alpha bits. There is no implicit layout fallback.
 
 Output slots cannot be reused until all external frame leases are dropped.
 Every successful conversion transfers Vulkan image ownership to the external

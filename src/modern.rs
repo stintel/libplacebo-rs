@@ -16,6 +16,11 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
+/// Opaque 10-bit BGR scanout format supported by RK3588 cluster planes.
+pub const OUTPUT_FOURCC: u32 = gbm::Format::Xbgr2101010 as u32;
+/// AFBC 16x16 with YTR and sparse bodies, without tiled headers.
+pub const OUTPUT_MODIFIER: u64 = (0x08_u64 << 56) | 1 | (1 << 4) | (1 << 6);
+
 /// Byte layout of one explicitly linear NV15 allocation.
 #[derive(Clone, Copy, Debug)]
 pub struct Nv15Layout {
@@ -163,7 +168,7 @@ impl DolbyVisionMetadata {
     }
 }
 
-/// Exact output layout for explicit-linear ABGR2101010 KMS import.
+/// Exact output layout for explicit AFBC XBGR2101010 KMS import.
 #[derive(Clone, Copy, Debug)]
 pub struct OutputLayout {
     pub width: u32,
@@ -437,16 +442,21 @@ impl Converter {
             .gbm
             .as_ref()
             .unwrap()
-            .create_buffer_object::<()>(
+            .create_buffer_object_with_modifiers2::<()>(
                 self.width,
                 self.height,
-                gbm::Format::Abgr2101010,
-                gbm::BufferObjectFlags::LINEAR | gbm::BufferObjectFlags::RENDERING,
+                gbm::Format::Xbgr2101010,
+                std::iter::once(gbm::Modifier::from(OUTPUT_MODIFIER)),
+                gbm::BufferObjectFlags::SCANOUT | gbm::BufferObjectFlags::RENDERING,
             )
-            .context("allocate linear RGB10 output")?;
+            .context("allocate XB30 AFBC 16x16 YTR sparse scanout output")?;
         ensure!(
-            bo.modifier() == gbm::Modifier::Linear,
-            "GBM output is not explicit linear"
+            u64::from(bo.modifier()) == OUTPUT_MODIFIER,
+            "GBM output did not preserve the requested AFBC modifier"
+        );
+        ensure!(
+            bo.plane_count() == 1 && bo.offset(0) == 0,
+            "AFBC output must have one memory plane at offset zero"
         );
         let fd = bo.fd().context("export RGB10 output")?;
         let allocation = nix::unistd::lseek(&fd, 0, nix::unistd::Whence::SeekEnd)
@@ -459,8 +469,8 @@ impl Converter {
             width: self.width,
             height: self.height,
             pitch: bo.stride(),
-            fourcc: gbm::Format::Abgr2101010 as u32,
-            modifier: 0,
+            fourcc: OUTPUT_FOURCC,
+            modifier: OUTPUT_MODIFIER,
             allocation_bytes: allocation as u64,
         };
         let mut state = TargetState {
@@ -473,7 +483,10 @@ impl Converter {
         // SAFETY: the GBM object and its exported fd are retained in Target.
         // Vulkan imports its own reference; all calls are serialized by core.
         unsafe {
-            let format = ffi::pl_find_fourcc(device.gpu, layout.fourcc);
+            // Vulkan represents XB30 storage as A2B10G10R10. The unused X
+            // bits occupy the alpha field; KMS ignores them. Keep the GBM
+            // layout and scanout fourcc XB30, including its actual modifier.
+            let format = ffi::pl_find_fourcc(device.gpu, gbm::Format::Abgr2101010 as u32);
             ensure!(
                 !format.is_null()
                     && !(*format).opaque
@@ -493,7 +506,7 @@ impl Converter {
                         handle: ffi::pl_handle { fd: fd.as_raw_fd() },
                         size: allocation as usize,
                         stride_w: layout.pitch as usize,
-                        drm_format_mod: 0,
+                        drm_format_mod: layout.modifier,
                         ..Default::default()
                     },
                     ..Default::default()
